@@ -44,3 +44,5 @@ alignment/mapping/*/*
 # Compiled python
 __pycache__/
 *.pyc
+# CIBERSORTx single-cell reference (~96 MB; rebuild with analysis/cibersortx/make_signature_reference.py)
+analysis/data/Cibersort/cibersortx_sc_reference.txt

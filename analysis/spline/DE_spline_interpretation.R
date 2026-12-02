@@ -15,8 +15,8 @@
 #   3. Choose k: elbow plot + preview of cluster shapes for several k.
 #   4. Final k-means clustering (z-scored trajectories), clusters ordered
 #      by peak age (early -> late).
-#   5. Figures: trajectory clusters; the genes with the largest increase
-#      and decrease with age, with their fitted curves.
+#   5. Figures: trajectory clusters; the genes with the largest increase and
+#      decrease with age, with their fitted curves.
 #
 # Inputs
 #   Results-presentation/analysis-output/spline_fit.rds   saved by DE_spline.R
@@ -47,8 +47,6 @@ seed       <- 1
 n_top        <- 3    # genes shown per direction (increasing / decreasing)
 trend_cutoff <- 0.8  # |Spearman rho| of the fitted curve with age to count as
                      # consistently increasing or decreasing
-min_logcpm   <- 2    # minimum average expression (log2 CPM), so tiny genes
-                     # with huge fold changes don't dominate
 
 result_dir <- here("Results-presentation", "analysis-output")
 figure_dir <- here("Results-presentation", "Figures")
@@ -72,6 +70,7 @@ tt           <- sp$tt
 sig_genes    <- sp$sig_genes
 spline_coefs <- sp$spline_coefs
 fdr_cutoff   <- sp$fdr_cutoff
+r2_cutoff    <- sp$r2_cutoff
 spline_df    <- sp$spline_df
 
 
@@ -219,7 +218,8 @@ p_clusters <- ggplot(traj_long, aes(wpc, z)) +
   facet_wrap(~ cluster) +
   labs(title = "Expression trajectories of age-varying genes",
        subtitle = paste0(length(sig_genes), " genes, FDR < ", fdr_cutoff,
-                         "; spline df = ", spline_df),
+                         ", R\u00b2 >= ", r2_cutoff, "; spline df = ", spline_df,
+                         if (isTRUE(sp$adjust_sex)) "; adjusted for sex" else ""),
        x = "Age (wpc)", y = "Scaled expression (z-score)") +
   theme_minimal(base_size = 12) +
   theme(panel.grid.minor = element_blank(),
@@ -229,17 +229,14 @@ print(p_clusters)
 ggsave(file.path(figure_dir, "spline_trajectory_clusters.png"), p_clusters,
        width = 10, height = 6.5, dpi = 300, bg = "white")
 
-# 5b. Genes with the largest increase and decrease with age
-# Ranked by the size of the fitted change (log2 CPM, oldest minus youngest
-# age), not by p-value: the smallest p-values can come from genes that are
-# high in only a few samples. Only genes whose fitted curve moves consistently
-# in one direction (|Spearman rho| >= trend_cutoff) and that are reasonably
-# expressed (logCPM >= min_logcpm) are considered.
+# 5b. Genes with the largest increase and decrease with age ----
+# Age-varying genes (FDR < fdr_cutoff, R^2 >= r2_cutoff from DE_spline.R) whose
+# fitted curve moves consistently in one direction (|Spearman rho| >=
+# trend_cutoff), ranked by the size of the fitted change (log2 CPM, oldest
+# minus youngest age).
 #
-# Where a gene has zero counts, its fitted curve keeps falling far below the
-# lowest observed values (the model's mean tends to 0), which inflates fold
-# changes. Adding the same small offset that cpm(prior.count = 2) adds to the
-# dots keeps both the curves and the fold changes on the scale of the data.
+# Curves get the same small offset that cpm(prior.count = 2) adds to the dots,
+# so genes with zero counts do not plunge far below the lowest observed values.
 prior_cpm   <- 2 / mean(y$samples$lib.size * y$samples$norm.factors) * 1e6
 grid_capped <- log2(2^grid_logcpm + prior_cpm)
 
@@ -247,9 +244,7 @@ trend  <- apply(grid_capped[sig_genes, , drop = FALSE], 1,
                 function(g) cor(g, wpc_grid, method = "spearman"))
 change <- grid_capped[sig_genes, n_grid] - grid_capped[sig_genes, 1]
 
-candidates <- tibble(gene_id = sig_genes, trend = trend, change = change) %>%
-  left_join(dplyr::select(tt, gene_id, logCPM), by = "gene_id") %>%
-  filter(logCPM >= min_logcpm)
+candidates <- tibble(gene_id = sig_genes, trend = unname(trend), change = unname(change))
 
 top_up <- candidates %>%
   filter(trend >= trend_cutoff) %>%
@@ -267,38 +262,39 @@ top_genes <- c(top_up, top_down)
 gene_names <- gene_anno$gene_name[match(top_genes, gene_anno$gene_id)]
 gene_names <- ifelse(is.na(gene_names), top_genes, gene_names)
 directions <- rep(c("increasing", "decreasing"), c(length(top_up), length(top_down)))
+change_top <- candidates$change[match(top_genes, candidates$gene_id)]
 
-panel_labels <- sprintf("%s\n%s, %+.1f log2", gene_names, directions, change[top_genes])
-names(panel_labels) <- top_genes
+panel_labels <- setNames(sprintf("%s\n%s, %+.1f log2", gene_names, directions, change_top),
+                         top_genes)
 
 obs_logcpm <- cpm(y, log = TRUE, prior.count = 2)
 
 obs_long <- as_tibble(obs_logcpm[top_genes, , drop = FALSE], rownames = "gene_id") %>%
   pivot_longer(-gene_id, names_to = "sample_name", values_to = "logCPM") %>%
   left_join(dplyr::select(meta, sample_name, wpc, sex), by = "sample_name") %>%
-  mutate(panel = unname(panel_labels[gene_id]))
+  mutate(panel = factor(panel_labels[gene_id], levels = panel_labels))
 
 fit_long <- as_tibble(grid_capped[top_genes, , drop = FALSE], rownames = "gene_id") %>%
   pivot_longer(-gene_id, names_to = "wpc", values_to = "logCPM") %>%
   mutate(wpc   = as.numeric(wpc),
-         panel = unname(panel_labels[gene_id]))
+         panel = factor(panel_labels[gene_id], levels = panel_labels))
 
-# One row per direction: increasing on top, decreasing below
-p_top <- ggplot(obs_long, aes(wpc, logCPM)) +
+# Increasing genes on the top row, decreasing below
+p_sig <- ggplot(obs_long, aes(wpc, logCPM)) +
   geom_point(aes(shape = sex), colour = "grey30", size = 2, alpha = 0.8) +
   geom_line(data = fit_long, colour = "#2166AC", linewidth = 1) +
-  facet_wrap(~ factor(panel, levels = panel_labels), ncol = n_top, scales = "free_y") +
+  facet_wrap(~ panel, ncol = n_top, scales = "free_y") +
   labs(title = "Genes with the largest increase and decrease with age",
-       subtitle = paste0("Age-varying genes (FDR < ", fdr_cutoff, ") with |Spearman rho| >= ",
-                         trend_cutoff, " and mean log2 CPM >= ", min_logcpm,
-                         ", ranked by fitted change"),
-       x = "Age (wpc)", y = "log2 CPM") +
+       subtitle = paste0("Age-varying genes (FDR < ", fdr_cutoff, ", R\u00b2 >= ", r2_cutoff,
+                         ") with |Spearman rho| >= ", trend_cutoff, ",\n",
+                         "ranked by fitted change (oldest minus youngest age)"),
+       x = "Age (wpc)", y = "log2 CPM", shape = "Sex") +
   theme_minimal(base_size = 11) +
   theme(panel.grid.minor = element_blank(),
         plot.title = element_text(face = "bold"))
-print(p_top)
+print(p_sig)
 
-ggsave(file.path(figure_dir, "spline_top_genes.png"), p_top,
+ggsave(file.path(figure_dir, "spline_top_genes.png"), p_sig,
        width = 10, height = 6.5, dpi = 300, bg = "white")
 
 
