@@ -1,7 +1,8 @@
 #!/usr/bin/env Rscript
 # Run from the project root: Rscript analysis/data-filtering/plot_read_filtering.R
 # The input MultiQC HTML retains the FastQC per-sequence quality distributions.
-# Outputs: Results-presentation/Figures/data-filtering/01_*.png to 13_*.png.
+# Outputs: Results-presentation/Figures/data-filtering/01_*.png to 13_*.png
+# and 21_*.png; tables are saved under Results-presentation/Tables/data-filtering.
 #
 # Bars represent individual samples, arranged by WPC and then run ID. The
 # quality plot sums all samples and uses Phred score on the x-axis.
@@ -15,7 +16,9 @@ library(base64enc)
 
 root <- here()
 out_dir <- file.path(root, "Results-presentation", "Figures", "data-filtering")
+table_dir <- file.path(root, "Results-presentation", "Tables", "data-filtering")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(table_dir, recursive = TRUE, showWarnings = FALSE)
 
 input <- function(...) {
   path <- file.path(root, ...)
@@ -68,10 +71,25 @@ save_plot <- function(plot, name, width = 13, height = 6) {
   ggsave(file.path(out_dir, name), plot, width = width, height = height,
          dpi = 180, bg = "white")
 }
-age_plot <- function(data, y, title, y_label, all_weeks = FALSE) {
-  ggplot(data, aes(x = if (all_weeks) calendar_x else x, y = {{ y }})) +
-    geom_col(width = if (all_weeks) bar_width * 0.92 else 0.94, fill = "#4682B4",
-             colour = if (all_weeks) NA else "white", linewidth = 0.15) +
+age_plot <- function(data, y, title, y_label, all_weeks = FALSE,
+                     fill_by_sex = FALSE) {
+  plot <- ggplot(data, aes(x = if (all_weeks) calendar_x else x, y = {{ y }}))
+  if (fill_by_sex) {
+    plot <- plot + geom_col(aes(fill = sex),
+                            width = if (all_weeks) bar_width * 0.92 else 0.94,
+                            colour = if (all_weeks) NA else "white",
+                            linewidth = 0.15) +
+      scale_fill_manual(name = "Sex",
+                        values = c(female = "#D83C85", male = "#2465B1"),
+                        labels = c(female = "Female", male = "Male"))
+  } else {
+    plot <- plot + geom_col(
+      width = if (all_weeks) bar_width * 0.92 else 0.94,
+      fill = "#4682B4", colour = if (all_weeks) NA else "white",
+      linewidth = 0.15
+    )
+  }
+  plot +
     age_axis(all_weeks) +
     labs(title = title, x = "Weeks post-conception (WPC)", y = y_label) +
     base_theme
@@ -89,7 +107,7 @@ if (anyNA(fastqc) || any(fastqc$reads <= 0) ||
 fastqc <- attach_metadata(fastqc, "FastQC summary")
 
 save_plot(age_plot(fastqc, reads, "Total sequenced reads",
-                   "Reads", all_weeks = TRUE) +
+                   "Reads", all_weeks = TRUE, fill_by_sex = TRUE) +
             scale_y_continuous(labels = scales::label_number(scale = 1e-6,
                                                               suffix = "M")),
           "01_total_reads.png")
@@ -131,10 +149,17 @@ read_star <- function(run) {
 star <- map_dfr(metadata$run, read_star) %>%
   attach_metadata("STAR logs") %>%
   mutate(category = factor(category, levels = rev(names(star_fields))))
+lowest_unique <- star %>%
+  filter(category == "Uniquely mapped") %>%
+  slice_min(pct, n = 1, with_ties = FALSE)
 save_plot(
   ggplot(star, aes(x, pct, fill = category)) +
     geom_col(width = 0.94, colour = "white", linewidth = 0.15) +
-    geom_hline(yintercept = 90, linetype = "dashed", linewidth = 0.5) +
+    geom_hline(yintercept = lowest_unique$pct, linetype = "dotted",
+               linewidth = 0.5) +
+    annotate("text", x = lowest_unique$x, y = lowest_unique$pct,
+             label = sprintf("%.1f%%", lowest_unique$pct),
+             vjust = -0.6, size = 2.5) +
     age_axis() + scale_y_continuous(expand = c(0, 0)) +
     coord_cartesian(ylim = c(0, 100)) +
     scale_fill_manual(values = c("Uniquely mapped" = "#4682B4",
@@ -177,17 +202,37 @@ if (length(extra_status)) {
   stop("Unexpected non-zero featureCounts statuses: ", paste(extra_status, collapse = ", "))
 }
 unique_status$category <- factor(unique_status$category, levels = rev(fc_levels))
+unique_status <- unique_status %>%
+  group_by(run) %>%
+  mutate(pct = 100 * records / sum(records)) %>%
+  ungroup()
+unique_status_totals <- unique_status %>%
+  group_by(run) %>%
+  summarise(pct = sum(pct), .groups = "drop")
+if (any(!is.finite(unique_status$pct)) ||
+    any(abs(unique_status_totals$pct - 100) > 1e-8)) {
+  stop("Unique-mode featureCounts percentages must sum to 100 per sample")
+}
+assigned_status <- unique_status %>%
+  filter(category == "Assigned") %>%
+  mutate(label_y = pct * 0.86, label = sprintf("%.1f%%", pct))
 save_plot(
-  ggplot(unique_status, aes(x, records, fill = category)) +
-    geom_col(width = 0.94, colour = "white", linewidth = 0.15) + age_axis() +
-    scale_y_continuous(labels = scales::label_number(scale = 1e-6, suffix = "M")) +
+  ggplot(unique_status, aes(x, pct, fill = category)) +
+    geom_col(width = 0.94, colour = "white", linewidth = 0.15) +
+    geom_text(data = assigned_status,
+              aes(x = x, y = label_y, label = label),
+              inherit.aes = FALSE, colour = "#1F2933",
+              fontface = "bold", size = 2.5) +
+    age_axis() +
+    scale_y_continuous(expand = c(0, 0)) +
+    coord_cartesian(ylim = c(0, 100)) +
     scale_fill_manual(values = c("Assigned" = "#80B6E9",
       "Unassigned: multi-mapping" = "#F35053",
       "Unassigned: no features" = "#48484E",
       "Unassigned: ambiguity" = "#F5A45D"), breaks = fc_levels) +
     labs(title = "featureCounts assignments: unique-read mode",
-         subtitle = "Multimapping alignment records are unassigned",
-         x = "Weeks post-conception (WPC)", y = "Alignment records", fill = NULL) +
+         subtitle = "Percent of sample records; multimapping records are unassigned",
+         x = "Weeks post-conception (WPC)", y = "Input records (%)", fill = NULL) +
     base_theme, "04_featurecounts_assignments.png")
 
 # The difference between modes isolates the fate of the records rejected as
@@ -269,6 +314,41 @@ if (nrow(assigned) != nrow(metadata) ||
         assigned$records[match(gene_totals$run, assigned$run)])) {
   stop("Annotated gene counts do not match unique featureCounts assignments")
 }
+protein_read_summary <- gene_totals %>%
+  group_by(wpc) %>%
+  summarise(
+    samples = n(),
+    female = sum(sex == "female"),
+    male = sum(sex == "male"),
+    minimum_unique_protein_reads = min(protein),
+    .groups = "drop"
+  ) %>%
+  arrange(wpc)
+write_tsv(protein_read_summary,
+          file.path(table_dir, "protein_coding_read_summary.tsv"))
+summary_grob <- gridExtra::tableGrob(
+  protein_read_summary %>%
+    transmute(
+      WPC = wpc,
+      Samples = samples,
+      Female = female,
+      Male = male,
+      `Minimum uniquely assigned protein-coding reads (M)` =
+        scales::number(minimum_unique_protein_reads / 1e6, accuracy = 0.1,
+                       suffix = "M")
+    ),
+  rows = NULL,
+  theme = gridExtra::ttheme_minimal(base_size = 11)
+)
+ggsave(
+  file.path(table_dir, "protein_coding_read_summary.png"),
+  summary_grob,
+  width = grid::convertWidth(sum(summary_grob$widths), "in",
+                             valueOnly = TRUE) + 0.4,
+  height = grid::convertHeight(sum(summary_grob$heights), "in",
+                               valueOnly = TRUE) + 0.4,
+  dpi = 300, bg = "white"
+)
 gene_stack <- gene_totals %>%
   pivot_longer(c(protein, other), names_to = "category", values_to = "reads") %>%
   mutate(category = factor(category, levels = c("other", "protein"),
@@ -419,16 +499,21 @@ pca_scores <- tibble(run = rownames(pca$x), PC1 = pca$x[, 1], PC2 = pca$x[, 2]) 
 if (anyNA(pca_scores$reads)) stop("Missing FastQC read totals for PCA samples")
 pc_labels <- sprintf("PC%d (%.1f%% variance)", 1:2, variance_pct)
 pca_subtitle <- "Variance-stabilized counts; 500 most variable protein-coding genes"
+sex_depth_scales <- function() {
+  list(
+    scale_colour_manual(name = "Sex", values = c(female = "#D83C85", male = "#2465B1"),
+                        labels = c(female = "Female", male = "Male")),
+    scale_alpha_continuous(name = "Total reads", range = c(0.4, 1),
+                           limits = range(fastqc$reads),
+                           labels = scales::label_number(scale = 1e-6, suffix = "M")),
+    guides(colour = guide_legend(override.aes = list(alpha = 1)),
+           alpha = guide_legend(override.aes = list(colour = "grey25")))
+  )
+}
 save_plot(
   ggplot(pca_scores, aes(PC1, PC2, colour = sex, alpha = reads)) +
     geom_point(size = 3.5) +
-    scale_colour_manual(name = "Sex", values = c(female = "#D83C85", male = "#2465B1"),
-                        labels = c(female = "Female", male = "Male")) +
-    scale_alpha_continuous(name = "Total reads",
-                           range = c(0.4, 1),
-                           labels = scales::label_number(scale = 1e-6, suffix = "M")) +
-    guides(colour = guide_legend(override.aes = list(alpha = 1)),
-           alpha = guide_legend(override.aes = list(colour = "grey25"))) +
+    sex_depth_scales() +
     labs(title = "PCA of protein-coding gene expression",
          subtitle = paste(pca_subtitle, "\nDarker points indicate greater read depth"),
          x = pc_labels[1], y = pc_labels[2]) +
@@ -448,4 +533,179 @@ pc_age_plot <- function(component, title, filename) {
 }
 pc_age_plot("PC1", "PC1 by developmental age", "12_pc1_vs_wpc.png")
 pc_age_plot("PC2", "PC2 by developmental age", "13_pc2_vs_wpc.png")
-message("Saved thirteen plots to ", out_dir)
+
+if (nrow(metadata) != 32L) {
+  stop("Sample-correlation heatmap requires all 32 samples")
+}
+replicate_counts <- count(metadata, wpc)
+single_replicate_weeks <- replicate_counts %>%
+  filter(n == 1) %>%
+  pull(wpc)
+if (!setequal(single_replicate_weeks, c(10, 12, 18))) {
+  stop("Expected single-replicate weeks 10, 12, and 18 WPC")
+}
+
+# Normalize using all protein-coding genes, then correlate only the genes that
+# passed the same edgeR expression filter used above.
+protein_dge <- edgeR::DGEList(protein_counts)
+protein_dge <- edgeR::normLibSizes(protein_dge, method = "TMM")
+log_cpm <- edgeR::cpm(protein_dge, log = TRUE, prior.count = 2)[
+  keep, metadata$run, drop = FALSE
+]
+sample_sd <- apply(log_cpm, 2, stats::sd)
+if (nrow(log_cpm) == 0L || any(!is.finite(log_cpm)) ||
+    any(!is.finite(sample_sd)) || any(sample_sd == 0)) {
+  stop("Filtered protein-coding log2-CPM must have finite, nonzero sample variance")
+}
+correlation_matrix <- stats::cor(log_cpm, method = "pearson")
+sample_order <- metadata %>%
+  arrange(wpc, run) %>%
+  pull(run)
+correlation_matrix <- correlation_matrix[sample_order, sample_order, drop = FALSE]
+correlation_limits <- c(min(correlation_matrix), 1)
+correlation_breaks <- seq(ceiling(correlation_limits[1] * 10) / 10, 1, by = 0.1)
+correlation_data <- as.data.frame(as.table(correlation_matrix)) %>%
+  rename(sample_x = Var1, sample_y = Var2, correlation = Freq)
+sample_labels <- setNames(
+  paste0(metadata$run, " (", metadata$wpc, " WPC)"),
+  metadata$run
+)
+
+save_plot(
+  ggplot(correlation_data, aes(sample_x, sample_y, fill = correlation)) +
+    geom_tile(colour = "white", linewidth = 0.15) +
+    geom_text(aes(label = sprintf("%.2f", correlation)), size = 2.1) +
+    scale_x_discrete(position = "top", limits = sample_order,
+                     labels = sample_labels, expand = expansion(add = 0)) +
+    scale_y_discrete(limits = rev(sample_order),
+                     labels = sample_labels[rev(sample_order)],
+                     expand = expansion(add = 0)) +
+    scale_fill_gradient(low = "#F7FBFF", high = "#6BAED6",
+                        limits = correlation_limits,
+                        breaks = correlation_breaks,
+                        labels = scales::label_number(accuracy = 0.1),
+                        name = "Pearson r") +
+    coord_fixed() +
+    labs(title = "Pairwise sample correlations",
+         subtitle = paste("TMM-normalized log2-CPM of edgeR-filtered protein-coding genes;",
+                          "32 samples ordered by WPC"),
+         x = NULL, y = NULL) +
+    base_theme +
+    theme(axis.text.x = element_text(angle = 90, hjust = 0, vjust = 0.5, size = 6),
+          axis.text.y = element_text(size = 6),
+          axis.ticks = element_blank(),
+          panel.grid = element_blank()),
+  "21_protein_coding_sample_correlations.png", width = 15, height = 14
+)
+
+replicate_samples <- metadata %>%
+  filter(wpc %in% replicate_counts$wpc[replicate_counts$n > 1])
+replicate_groups <- split(replicate_samples$run, replicate_samples$wpc)
+same_week_correlations <- purrr::imap_dfr(replicate_groups, function(runs, week) {
+  purrr::map_dfr(runs, function(run) {
+    peers <- setdiff(runs, run)
+    tibble(
+      run = run,
+      wpc = as.integer(week),
+      comparison = "same_week_replicates",
+      comparison_wpc = as.integer(week),
+      comparator_count = length(peers),
+      comparison_run = NA_character_,
+      median_pearson_r = median(correlation_matrix[run, peers]),
+      pearson_r = NA_real_
+    )
+  })
+}
+)
+
+observed_weeks <- sort(unique(metadata$wpc))
+single_samples <- metadata %>% filter(wpc %in% single_replicate_weeks)
+adjacent_week_correlations <- purrr::map_dfr(
+  seq_len(nrow(single_samples)),
+  function(i) {
+    sample <- single_samples[i, ]
+    previous_weeks <- observed_weeks[observed_weeks < sample$wpc]
+    next_weeks <- observed_weeks[observed_weeks > sample$wpc]
+    if (!length(previous_weeks) || !length(next_weeks)) {
+      stop("Single-replicate week ", sample$wpc,
+           " requires an earlier and later sampled week")
+    }
+    adjacent_weeks <- c(max(previous_weeks), min(next_weeks))
+    purrr::map_dfr(adjacent_weeks, function(adjacent_wpc) {
+      adjacent_runs <- metadata$run[metadata$wpc == adjacent_wpc]
+      tibble(
+        run = sample$run,
+        wpc = sample$wpc,
+        comparison = "adjacent_week",
+        comparison_wpc = adjacent_wpc,
+        comparator_count = length(adjacent_runs),
+        comparison_run = adjacent_runs,
+        median_pearson_r = NA_real_,
+        pearson_r = unname(correlation_matrix[sample$run, adjacent_runs])
+      )
+    })
+  })
+correlation_summary <- bind_rows(same_week_correlations,
+                                 adjacent_week_correlations) %>%
+  arrange(wpc, run, comparison_wpc, comparison_run)
+summary_path <- file.path(table_dir, "21_sample_correlation_summary.tsv")
+write_tsv(correlation_summary, summary_path)
+print(correlation_summary, n = Inf)
+
+wpc_correlations <- purrr::map_dfr(observed_weeks, function(week) {
+  runs <- metadata$run[metadata$wpc == week]
+  if (length(runs) > 1L) {
+    within_week <- correlation_matrix[runs, runs, drop = FALSE]
+    pairwise_correlations <- within_week[lower.tri(within_week)]
+    tibble(
+      wpc = week,
+      comparison = "Biological Replicates",
+      median_pearson_r = median(pairwise_correlations)
+    )
+  } else {
+    adjacent <- filter(adjacent_week_correlations, wpc == week)
+    if (!nrow(adjacent)) {
+      stop("No adjacent-week correlations available for WPC ", week)
+    }
+    tibble(
+      wpc = week,
+      comparison = "Adjacent weeks",
+      median_pearson_r = median(adjacent$pearson_r)
+    )
+  }
+})
+if (nrow(wpc_correlations) != length(observed_weeks) ||
+    any(!is.finite(wpc_correlations$median_pearson_r))) {
+  stop("WPC median correlations must be finite and include every observed week")
+}
+wpc_correlation_path <- file.path(table_dir, "minimum_sample_correlation_by_wpc.tsv")
+write_tsv(
+  wpc_correlations,
+  wpc_correlation_path
+)
+wpc_correlation_grob <- gridExtra::tableGrob(
+  wpc_correlations %>%
+    transmute(
+      WPC = wpc,
+      `Compared with` = comparison,
+      `Median Pearson r` = scales::number(median_pearson_r, accuracy = 0.01)
+    ),
+  rows = NULL,
+  theme = gridExtra::ttheme_minimal(base_size = 11)
+)
+wpc_correlation_image <- file.path(
+  table_dir, "minimum_sample_correlation_by_wpc.png"
+)
+ggsave(
+  wpc_correlation_image,
+  wpc_correlation_grob,
+  width = grid::convertWidth(sum(wpc_correlation_grob$widths), "in",
+                             valueOnly = TRUE) + 0.4,
+  height = grid::convertHeight(sum(wpc_correlation_grob$heights), "in",
+                               valueOnly = TRUE) + 0.4,
+  dpi = 300, bg = "white"
+)
+print(wpc_correlations)
+message("Saved fourteen plots (01-13, 21) to ", out_dir)
+message("Saved sample-correlation summary to ", summary_path)
+message("Saved WPC correlation table to ", wpc_correlation_image)

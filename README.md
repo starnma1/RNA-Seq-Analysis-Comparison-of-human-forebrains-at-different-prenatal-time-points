@@ -207,6 +207,47 @@ Rscript analysis/run_all.R
 
 or `source("analysis/run_all.R")` in RStudio. Each script runs in a clean environment, and the run stops at the first script that fails. To skip steps that are already up to date, set `run_from` at the top of `run_all.R` (for example `run_from <- 8` reruns only the clustering and both enrichments).
 
+The standalone `analysis/data-filtering/plot_read_filtering.R` script generates
+thirteen QC and filtering plots in `Results-presentation/Figures/data-filtering/`.
+Run it from the project root with `Rscript analysis/data-filtering/plot_read_filtering.R`.
+It needs the sample sheet, FastQC MultiQC summary and HTML report, STAR final
+logs, both featureCounts summaries, the annotated unique-count matrix, the
+analysis metadata, protein-coding and plotting matrices, edgeR, and DESeq2.
+Sample bars have small gaps; only the total-read plot also includes empty
+weeks. The quality-score plot sums reads across samples by Phred score, reports
+the percentage with mean Phred score at least 29 and the lowest sample-average
+score, and shows background bands below 20, 20–28, and
+28 and above. The
+multimapper plot shows raw alignment-record counts from the multi-mapping
+category in unique-read mode, with the percentage assigned in the multimapper
+run labelled above each bar; these records are not distinct reads. Plot 08 sums
+unfiltered protein-coding gene-assigned read counts per sample. Plot 09 bins
+each protein-coding gene's total count across samples in 100,000-read bins,
+including genes with zero counts; its gene-count axis uses a log1p scale.
+Plot 10 counts protein-coding genes that pass edgeR `filterByExpr` with the
+spline analysis design and have at least one uniquely assigned read in the
+sample being plotted. The filter is applied across samples, not separately to
+each sample.
+Plots 11–13 use the existing exploratory PCA workflow: variance-stabilized
+counts for the 500 most variable genes in the low-count-filtered plotting
+matrix. Plot 11 shows PC1 against PC2, coloured by sex (pink for female, blue
+for male) with darker points indicating greater total FastQC read depth; plots
+12 and 13 show the corresponding sample scores against WPC.
+The standalone `analysis/data-filtering/plot_sex_analysis.R` script generates
+plots 14–20 in the same folder. Run it from the project root with
+`Rscript analysis/data-filtering/plot_sex_analysis.R`. It uses the sample sheet,
+analysis metadata, FastQC summary, annotated unique-count matrix,
+`index/gene_chromosomes.tsv`, and DESeq2. Plots 14 and 15 show PC1 and PC2
+against WPC, and plot 16 shows PC1 against PC2, for protein-coding X- and
+Y-chromosome genes, including zero-count genes. Counts are variance-stabilized
+using the full gene matrix before selecting protein-coding X/Y genes;
+points use the same sex and read-depth colouring as plot 11. Plot 17 compares
+samples by sex using the raw sum of uniquely assigned reads across all
+protein-coding Y-chromosome genes, without read-depth normalization.
+Plots 18–20 show PC1 vs PC2 and each component vs WPC for male samples only,
+using all protein-coding Y-chromosome genes. Counts are variance-stabilized
+using the full gene matrix restricted to male samples before selecting those genes.
+
 The scripts, in the order `run_all.R` runs them:
 
 | Order | Script | Needs | Produces |
