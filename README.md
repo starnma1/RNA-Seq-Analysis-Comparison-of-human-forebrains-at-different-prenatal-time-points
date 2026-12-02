@@ -100,6 +100,13 @@ flowchart LR
 └── PROJECT_PLAN.md           Project plan and timeline
 ```
 
+To extract versioned gene IDs and chromosome names from the reference GTF:
+
+```sh
+python3 preprocessing/scripts/reference/gene-chromosomes.py
+```
+This writes `index/gene_chromosomes.tsv`.
+
 ------------------------------------------------------------------------
 
 ## Setup {#setup}
