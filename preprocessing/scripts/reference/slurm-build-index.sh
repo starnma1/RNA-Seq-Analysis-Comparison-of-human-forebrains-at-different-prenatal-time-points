@@ -29,4 +29,4 @@ fi
      --genomeDir star-index \
      --genomeFastaFiles "$FASTA_FILE" \
      --sjdbGTFfile "$GTF_FILE" \
-     --sjdbOverhang 100
+     --sjdbOverhang 99
