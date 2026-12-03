@@ -12,6 +12,7 @@ library(edgeR)
 library(here)
 library(splines)
 library(tidyverse)
+source(here("analysis", "data-filtering", "plot_preprocess.R"))
 
 root <- here()
 figure_dir <- file.path(root, "Results-presentation", "Figures", "data-filtering")
@@ -19,66 +20,22 @@ table_dir <- file.path(root, "Results-presentation", "Tables", "data-filtering")
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(table_dir, recursive = TRUE, showWarnings = FALSE)
 
-input <- function(...) {
-  path <- file.path(root, ...)
-  if (!file.exists(path)) stop("Missing input: ", path)
-  path
-}
 save_plot <- function(plot, name, width = 12, height = 7) {
   ggsave(file.path(figure_dir, name), plot, width = width, height = height,
          dpi = 180, bg = "white")
 }
-check_samples <- function(ids, metadata, source) {
-  if (anyNA(ids) || anyDuplicated(ids) || !setequal(ids, metadata$run)) {
-    stop(source, " must contain exactly one entry for every metadata sample")
-  }
-}
-
-metadata <- read_tsv(input("analysis", "data", "sample_metadata.tsv"),
-                     show_col_types = FALSE) %>%
-  select(run, sex, wpc) %>%
-  arrange(wpc, run)
-if (nrow(metadata) != 32L || anyNA(metadata$run) || anyDuplicated(metadata$run) ||
-    anyNA(metadata$sex) || anyNA(metadata$wpc) ||
-    any(!is.finite(metadata$wpc)) ||
-    any(!metadata$sex %in% c("female", "male"))) {
-  stop("Expected 32 samples with unique run IDs, finite WPC, and female/male sex")
-}
+plot_inputs <- load_plot_data()
+metadata <- plot_inputs$metadata
+if (nrow(metadata) != 32L) stop("Expected 32 samples")
 metadata <- metadata %>%
   mutate(sex = factor(sex, levels = c("female", "male"),
                       labels = c("Female", "Male")))
 
-counts <- as.matrix(read.csv(input("analysis", "data", "protein_coding_counts.csv"),
-                             row.names = 1, check.names = FALSE))
-check_samples(colnames(counts), metadata, "Protein-coding count matrix")
-if (!is.numeric(counts) || anyNA(counts) || any(!is.finite(counts)) ||
-    any(counts < 0) || anyNA(rownames(counts)) || anyDuplicated(rownames(counts))) {
-  stop("Invalid protein-coding gene counts")
-}
-counts <- counts[, metadata$run, drop = FALSE]
-
-gene_annotation <- read_tsv(input("analysis", "data", "gene_annotation.tsv"),
-                            show_col_types = FALSE)
-if (!all(c("gene_id", "gene_name") %in% names(gene_annotation)) ||
-    anyNA(gene_annotation$gene_id) || anyDuplicated(gene_annotation$gene_id) ||
-    !setequal(rownames(counts), gene_annotation$gene_id)) {
-  stop("Gene annotation must contain one entry for every protein-coding gene")
-}
-chromosomes <- read_tsv(input("index", "gene_chromosomes.tsv"),
-                        show_col_types = FALSE)
-if (!all(c("gene_id", "chromosome") %in% names(chromosomes)) ||
-    anyNA(chromosomes$gene_id) || anyDuplicated(chromosomes$gene_id) ||
-    !all(rownames(counts) %in% chromosomes$gene_id)) {
-  stop("Chromosome annotation must contain one entry for every counted gene")
-}
-chromosome_info <- tibble(
-  gene_id = rownames(counts),
-  chromosome = chromosomes$chromosome[match(rownames(counts), chromosomes$gene_id)]
-) %>%
+counts <- plot_inputs$protein_counts
+gene_annotation <- plot_inputs$genes %>% filter(gene_biotype == "protein_coding")
+chromosome_info <- gene_annotation %>%
+  select(gene_id, chromosome) %>%
   mutate(autosomal = chromosome %in% paste0("chr", 1:22))
-if (anyNA(chromosome_info$chromosome)) {
-  stop("Missing chromosome assignments for protein-coding genes")
-}
 
 design <- model.matrix(~ sex + ns(wpc, df = 3), data = metadata)
 expected_columns <- c("(Intercept)", "sexMale", paste0("ns(wpc, df = 3)", 1:3))
@@ -90,11 +47,8 @@ rownames(design) <- metadata$run
 sex_coefficient <- match("sexMale", colnames(design))
 age_coefficients <- match(expected_columns[3:5], colnames(design))
 
-protein_dge <- DGEList(counts = counts)
-keep <- filterByExpr(protein_dge, design = design)
-if (!any(keep)) stop("No protein-coding genes passed edgeR filterByExpr")
-protein_dge <- normLibSizes(protein_dge, method = "TMM")
-dge_filt <- protein_dge[keep, metadata$run, keep.lib.sizes = TRUE]
+sex_view <- expression_views(counts, design)
+dge_filt <- sex_view$dge
 dge_filt <- estimateDisp(dge_filt, design, robust = TRUE)
 fit <- glmQLFit(dge_filt, design, robust = TRUE)
 
@@ -170,7 +124,7 @@ fitted_data <- as_tibble(fitted_logcpm, rownames = "gene_id") %>%
   ) %>%
   left_join(top_genes, by = "gene_id")
 
-observed_logcpm <- cpm(dge_filt, log = TRUE, prior.count = 2)
+observed_logcpm <- sex_view$log_cpm
 observed_data <- as_tibble(
   observed_logcpm[top_gene_ids, , drop = FALSE],
   rownames = "gene_id"

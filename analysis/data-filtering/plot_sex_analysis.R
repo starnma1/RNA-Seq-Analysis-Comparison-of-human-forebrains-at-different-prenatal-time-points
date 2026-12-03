@@ -4,37 +4,15 @@
 
 library(here)
 library(tidyverse)
+source(here("analysis", "data-filtering", "plot_preprocess.R"))
 
 root <- here()
 out_dir <- file.path(root, "Results-presentation", "Figures", "data-filtering")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
-input <- function(...) {
-  path <- file.path(root, ...)
-  if (!file.exists(path)) stop("Missing input: ", path)
-  path
-}
-run_id <- function(x) sub("_.*$", "", x)
-check_samples <- function(ids, metadata, source) {
-  if (anyNA(ids) || anyDuplicated(ids) || !setequal(ids, metadata$run)) {
-    stop(source, " must contain exactly one entry for every metadata sample")
-  }
-}
-metadata <- read_tsv(input("raw", "samples.tsv"), show_col_types = FALSE) %>%
-  select(run, wpc, sex) %>%
-  arrange(wpc, run) %>%
-  mutate(x = row_number())
-if (anyNA(metadata$run) || anyDuplicated(metadata$run) || anyNA(metadata$wpc) ||
-    anyNA(metadata$sex) || any(!metadata$sex %in% c("female", "male"))) {
-  stop("Sample metadata must have unique run IDs, WPC and female/male sex values")
-}
-analysis_metadata <- read_tsv(input("analysis", "data", "sample_metadata.tsv"),
-                              show_col_types = FALSE)
-check_samples(analysis_metadata$run, metadata, "analysis sample metadata")
-if (anyNA(analysis_metadata$wpc) ||
-    any(analysis_metadata$wpc != metadata$wpc[match(analysis_metadata$run, metadata$run)])) {
-  stop("Analysis and raw sample metadata disagree on WPC")
-}
+input <- plot_input
+plot_inputs <- load_plot_data()
+metadata <- plot_inputs$metadata %>% mutate(x = row_number())
 fastqc <- read_tsv(input("library_qc", "multiqc", "fastq_qc_report_data",
                          "multiqc_fastqc.txt"), show_col_types = FALSE) %>%
   transmute(run = run_id(Sample), reads = `Total Sequences`)
@@ -42,27 +20,9 @@ check_samples(fastqc$run, metadata, "FastQC summary")
 if (anyNA(fastqc$reads) || any(!is.finite(fastqc$reads)) || any(fastqc$reads <= 0)) {
   stop("Invalid FastQC sequence totals")
 }
-genes <- read_csv(input("quantification", "Output", "gene_counts_annotated_unique.csv"),
-                  show_col_types = FALSE)
-if (!all(c("gene_id", "gene_name", "gene_biotype", "gene_length") %in% names(genes)) ||
-    anyNA(genes$gene_id) || anyDuplicated(genes$gene_id)) {
-  stop("Invalid annotated gene table")
-}
-sample_cols <- setdiff(names(genes), c("gene_id", "gene_name", "gene_biotype", "gene_length"))
-check_samples(run_id(sample_cols), metadata, "annotated unique gene counts")
-counts <- as.matrix(genes[, sample_cols])
-if (!is.numeric(counts) || anyNA(counts) || any(!is.finite(counts)) || any(counts < 0)) {
-  stop("Invalid annotated gene counts")
-}
-colnames(counts) <- run_id(sample_cols)
-chromosomes <- read_tsv(input("index", "gene_chromosomes.tsv"), show_col_types = FALSE)
-if (!all(c("gene_id", "chromosome") %in% names(chromosomes)) ||
-    anyNA(chromosomes$gene_id) || anyNA(chromosomes$chromosome) ||
-    anyDuplicated(chromosomes$gene_id) ||
-    !setequal(chromosomes$gene_id, genes$gene_id)) {
-  stop("Chromosome annotation must contain exactly one entry per counted gene")
-}
-gene_chromosome <- chromosomes$chromosome[match(genes$gene_id, chromosomes$gene_id)]
+genes <- plot_inputs$genes
+counts <- plot_inputs$counts
+gene_chromosome <- genes$chromosome
 is_protein <- !is.na(genes$gene_biotype) & genes$gene_biotype == "protein_coding"
 is_xy <- is_protein & gene_chromosome %in% c("chrX", "chrY")
 is_y <- is_protein & gene_chromosome == "chrY"
@@ -80,7 +40,7 @@ save_plot <- function(plot, name, width = 13, height = 6) {
 }
 sex_depth_scales <- function() {
   list(
-    scale_colour_manual(name = "Sex", values = c(female = "#D83C85", male = "#2465B1"),
+    scale_colour_manual(name = "Sex", values = plot_sex_colours,
                         labels = c(female = "Female", male = "Male")),
     scale_alpha_continuous(name = "Total reads", range = c(0.4, 1),
                            limits = range(fastqc$reads),
@@ -90,14 +50,11 @@ sex_depth_scales <- function() {
   )
 }
 
-all_counts <- counts[, analysis_metadata$run, drop = FALSE]
-xy_vst <- DESeq2::vst(all_counts)[is_xy, , drop = FALSE]
-if (any(!is.finite(xy_vst))) stop("Invalid transformed X/Y gene counts")
-xy_pca <- prcomp(t(xy_vst))
-if (sum(xy_pca$sdev^2) == 0) stop("X/Y gene counts have no PCA variance")
-xy_variance_pct <- 100 * xy_pca$sdev[1:2]^2 / sum(xy_pca$sdev^2)
-xy_scores <- tibble(run = rownames(xy_pca$x), PC1 = xy_pca$x[, 1],
-                    PC2 = xy_pca$x[, 2]) %>%
+xy_ids <- intersect(genes$gene_id[is_xy], rownames(plot_inputs$age$log_cpm))
+if (length(xy_ids) < 2) stop("X/Y PCA requires at least two filtered genes")
+xy_pca <- pca_view(plot_inputs$age$log_cpm[xy_ids, , drop = FALSE])
+xy_variance_pct <- xy_pca$variance_pct
+xy_scores <- xy_pca$scores %>%
   left_join(metadata, by = "run") %>%
   left_join(fastqc, by = "run")
 check_samples(xy_scores$run, metadata, "X/Y PCA scores")
@@ -117,8 +74,8 @@ pc_age_plot <- function(scores, variance_pct, component, title, subtitle, filena
       base_theme, filename
   )
 }
-xy_subtitle <- paste0(sum(is_xy),
-                      " protein-coding X/Y genes, variance-stabilized counts; darker = more reads")
+xy_subtitle <- paste0(length(xy_ids),
+                      " filtered protein-coding X/Y genes, TMM log2-CPM; darker = more reads")
 pc_age_plot(xy_scores, xy_variance_pct, "PC1", "X/Y chromosome PC1 by developmental age",
             xy_subtitle, "14_xy_pc1_vs_wpc.png")
 pc_age_plot(xy_scores, xy_variance_pct, "PC2", "X/Y chromosome PC2 by developmental age",
@@ -153,20 +110,20 @@ save_plot(
 
 male_runs <- metadata$run[metadata$sex == "male"]
 if (length(male_runs) < 3) stop("Y-chromosome PCA requires at least three male samples")
-male_counts <- all_counts[, colnames(all_counts) %in% male_runs, drop = FALSE]
-male_y_vst <- DESeq2::vst(male_counts)[is_y, , drop = FALSE]
-if (any(!is.finite(male_y_vst))) stop("Invalid transformed male Y-gene counts")
-male_y_pca <- prcomp(t(male_y_vst))
-if (sum(male_y_pca$sdev^2) == 0) stop("Male Y-gene counts have no PCA variance")
-male_y_variance_pct <- 100 * male_y_pca$sdev[1:2]^2 / sum(male_y_pca$sdev^2)
-male_y_scores <- tibble(run = rownames(male_y_pca$x), PC1 = male_y_pca$x[, 1],
-                        PC2 = male_y_pca$x[, 2]) %>%
+male_metadata <- filter(metadata, sex == "male")
+male_view <- expression_views(plot_inputs$protein_counts[, male_runs, drop = FALSE],
+                              age_design(male_metadata))
+male_y_ids <- intersect(genes$gene_id[is_y], rownames(male_view$log_cpm))
+if (length(male_y_ids) < 2) stop("Male Y PCA requires at least two filtered genes")
+male_y_pca <- pca_view(male_view$log_cpm[male_y_ids, , drop = FALSE])
+male_y_variance_pct <- male_y_pca$variance_pct
+male_y_scores <- male_y_pca$scores %>%
   left_join(metadata, by = "run") %>%
   left_join(fastqc, by = "run")
 check_samples(male_y_scores$run, filter(metadata, sex == "male"), "male Y PCA scores")
 if (anyNA(male_y_scores$reads)) stop("Missing FastQC read totals for male Y PCA samples")
-male_y_subtitle <- paste0(sum(is_y), " protein-coding Y genes, ", length(male_runs),
-                          " male samples; variance-stabilized counts; darker = more reads")
+male_y_subtitle <- paste0(length(male_y_ids), " filtered protein-coding Y genes, ",
+                          length(male_runs), " male samples; TMM log2-CPM; darker = more reads")
 save_plot(
   ggplot(male_y_scores, aes(PC1, PC2, colour = sex, alpha = reads)) +
     geom_point(size = 3.5) +

@@ -184,12 +184,29 @@ or `source("analysis/run_all.R")` in RStudio. Each script runs in a clean R sess
 
 ### Data-filtering and sex-analysis plots (standalone)
 
+The plotting scripts in `analysis/data-filtering/` share
+`plot_preprocess.R`. It loads the current annotated unique featureCounts and
+sample metadata, provides sample/gene summaries and raw count matrices, and
+constructs expression views using `filterByExpr` followed by TMM on filtered
+library sizes. PCA and sample correlations use TMM log2-CPM with
+`prior.count = 2`; edgeR spline models use filtered raw counts and TMM
+offsets. The age-only spline design is the default; sex-adjusted models and
+male-only Y PCA use their own designs and can retain different genes.
+Run `Rscript analysis/data-filtering/plot_preprocess.R` to inspect sample
+summaries and the age-filtered gene count.
+
+These plotting scripts use the current featureCounts files, which may differ
+from saved `analysis/data/` matrices and `spline_fit.rds`. Rerun the main
+analysis pipeline separately to update those results. The exploratory PCA and
+heatmap outside `analysis/data-filtering/` still use their original
+low-count filter and DESeq2 VST.
+
 The standalone `analysis/data-filtering/plot_read_filtering.R` script generates
-thirteen QC and filtering plots in `Results-presentation/Figures/data-filtering/`.
+fourteen QC and filtering plots in `Results-presentation/Figures/data-filtering/`.
 Run it from the project root with `Rscript analysis/data-filtering/plot_read_filtering.R`.
 It needs the sample sheet, FastQC MultiQC summary and HTML report, STAR final
 logs, both featureCounts summaries, the annotated unique-count matrix, the
-analysis metadata, protein-coding and plotting matrices, edgeR, and DESeq2.
+analysis metadata, chromosome annotations, and edgeR.
 Sample bars have small gaps; only the total-read plot also includes empty
 weeks. The quality-score plot sums reads across samples by Phred score, reports
 the percentage with mean Phred score at least 29 and the lowest sample-average
@@ -205,25 +222,35 @@ Plot 10 counts protein-coding genes that pass edgeR `filterByExpr` with the
 spline analysis design and have at least one uniquely assigned read in the
 sample being plotted. The filter is applied across samples, not separately to
 each sample.
-Plots 11–13 use the existing exploratory PCA workflow: variance-stabilized
-counts for the 500 most variable genes in the low-count-filtered plotting
-matrix. Plot 11 shows PC1 against PC2, coloured by sex (pink for female, blue
+
+To compare unique-mode featureCounts assignments before and after the reference
+haplotype/PAR fix, run
+`Rscript analysis/data-filtering/plot_haplo_fix.R`. It compares the archived
+pre-fix summary in `quantification/Output/featurecounts-06112026/` with the
+current summary and writes
+`Results-presentation/Figures/data-filtering/24_haplo_fix_unique_assignment.png`.
+Plots 11–13 use TMM log2-CPM for the 500 most variable age-filtered
+protein-coding genes. Plot 11 shows PC1 against PC2, coloured by sex (pink for female, blue
 for male) with darker points indicating greater total FastQC read depth; plots
-12 and 13 show the corresponding sample scores against WPC.
+12 and 13 show the corresponding sample scores against WPC. Plot 12 uses the
+same sex colours as plot 11 without a legend.
 The standalone `analysis/data-filtering/plot_sex_analysis.R` script generates
 plots 14–20 in the same folder. Run it from the project root with
 `Rscript analysis/data-filtering/plot_sex_analysis.R`. It uses the sample sheet,
 analysis metadata, FastQC summary, annotated unique-count matrix,
-`index/gene_chromosomes.tsv`, and DESeq2. Plots 14 and 15 show PC1 and PC2
-against WPC, and plot 16 shows PC1 against PC2, for protein-coding X- and
-Y-chromosome genes, including zero-count genes. Counts are variance-stabilized
-using the full gene matrix before selecting protein-coding X/Y genes;
+`index/gene_chromosomes.tsv`, and edgeR. Plots 14 and 15 show PC1 and PC2
+against WPC, and plot 16 shows PC1 against PC2, for age-filtered protein-coding
+X- and Y-chromosome genes using the shared TMM log2-CPM view;
 points use the same sex and read-depth colouring as plot 11. Plot 17 compares
 samples by sex using the raw sum of uniquely assigned reads across all
 protein-coding Y-chromosome genes, without read-depth normalization.
-Plots 18–20 show PC1 vs PC2 and each component vs WPC for male samples only,
-using all protein-coding Y-chromosome genes. Counts are variance-stabilized
-using the full gene matrix restricted to male samples before selecting those genes.
+Plots 18–20 show PC1 vs PC2 and each component vs WPC for male samples only.
+Their filter and TMM factors are estimated on the male protein-coding counts
+before selecting Y-chromosome genes.
+
+Run `Rscript analysis/data-filtering/plot_heatmap.R` for plot 26: the 50 most
+variable genes from the shared age-filtered TMM log2-CPM view, scaled by gene
+and displayed with samples ordered by age.
 
 ### 16–18. Deconvolution with CIBERSORTx
 

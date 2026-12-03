@@ -13,6 +13,7 @@ library(here)
 library(tidyverse)
 library(jsonlite)
 library(base64enc)
+source(here("analysis", "data-filtering", "plot_preprocess.R"))
 
 root <- here()
 out_dir <- file.path(root, "Results-presentation", "Figures", "data-filtering")
@@ -20,26 +21,9 @@ table_dir <- file.path(root, "Results-presentation", "Tables", "data-filtering")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(table_dir, recursive = TRUE, showWarnings = FALSE)
 
-input <- function(...) {
-  path <- file.path(root, ...)
-  if (!file.exists(path)) stop("Missing input: ", path)
-  path
-}
-
-run_id <- function(x) sub("_.*$", "", x)
-check_samples <- function(ids, metadata, source) {
-  if (anyNA(ids) || anyDuplicated(ids) || !setequal(ids, metadata$run)) {
-    stop(source, " must contain exactly one entry for every metadata sample")
-  }
-}
-
-metadata <- read_tsv(input("raw", "samples.tsv"), show_col_types = FALSE) %>%
-  select(run, wpc, sex) %>%
-  arrange(wpc, run)
-if (anyNA(metadata$wpc) || anyDuplicated(metadata$run) ||
-    anyNA(metadata$sex) || any(!metadata$sex %in% c("female", "male"))) {
-  stop("Sample metadata must have unique run IDs, WPC and female/male sex values")
-}
+input <- plot_input
+plot_inputs <- load_plot_data()
+metadata <- plot_inputs$metadata
 max_replicates <- max(count(metadata, wpc)$n)
 bar_width <- 0.8 / max_replicates
 metadata <- metadata %>%
@@ -290,23 +274,10 @@ save_plot(
          caption = "Records are alignments, not distinct reads.",
          fill = NULL) + base_theme, "05_multimapping_gene_overlap.png")
 
-genes <- read_csv(input("quantification", "Output", "gene_counts_annotated_unique.csv"),
-                  show_col_types = FALSE)
-if (!all(c("gene_id", "gene_biotype") %in% names(genes)) ||
-    anyNA(genes$gene_id) || anyDuplicated(genes$gene_id)) {
-  stop("Invalid annotated gene table")
-}
-sample_cols <- setdiff(names(genes), c("gene_id", "gene_name", "gene_biotype", "gene_length"))
-check_samples(run_id(sample_cols), metadata, "annotated unique gene counts")
-counts <- as.matrix(genes[, sample_cols])
-if (!is.numeric(counts) || anyNA(counts) || any(counts < 0)) {
-  stop("Invalid annotated gene counts")
-}
-colnames(counts) <- run_id(sample_cols)
-is_pc <- !is.na(genes$gene_biotype) & genes$gene_biotype == "protein_coding"
-if (!any(is_pc)) stop("No protein-coding genes found")
-gene_totals <- tibble(run = colnames(counts), protein = colSums(counts[is_pc, , drop = FALSE]),
-                      other = colSums(counts[!is_pc, , drop = FALSE])) %>%
+protein_counts <- plot_inputs$protein_counts
+gene_totals <- plot_inputs$samples %>%
+  transmute(run, protein = protein_reads, other = total_assigned - protein_reads,
+            total = total_assigned, retained = retained_reads, expressed = expressed_genes) %>%
   attach_metadata("annotated gene counts")
 assigned <- unique_fc %>% filter(Status == "Assigned") %>% select(run, records)
 if (nrow(assigned) != nrow(metadata) ||
@@ -314,6 +285,10 @@ if (nrow(assigned) != nrow(metadata) ||
         assigned$records[match(gene_totals$run, assigned$run)])) {
   stop("Annotated gene counts do not match unique featureCounts assignments")
 }
+if (anyNA(gene_totals$retained) || any(gene_totals$retained > gene_totals$protein)) {
+  stop("Filtered protein-coding reads exceed annotated protein-coding counts")
+}
+lowest_retained <- gene_totals %>% slice_min(retained, n = 1, with_ties = FALSE)
 protein_read_summary <- gene_totals %>%
   group_by(wpc) %>%
   summarise(
@@ -349,18 +324,23 @@ ggsave(
                                valueOnly = TRUE) + 0.4,
   dpi = 300, bg = "white"
 )
-gene_stack <- gene_totals %>%
-  pivot_longer(c(protein, other), names_to = "category", values_to = "reads") %>%
-  mutate(category = factor(category, levels = c("other", "protein"),
-    labels = c("Other or unannotated biotype", "Protein-coding")))
 save_plot(
-  ggplot(gene_stack, aes(x, reads, fill = category)) +
-    geom_col(width = 0.94, colour = "white", linewidth = 0.15) + age_axis() +
+  ggplot(gene_totals, aes(x)) +
+    geom_col(aes(y = total, fill = "All uniquely assigned reads"),
+             width = 0.94, colour = "white", linewidth = 0.15) +
+    geom_col(aes(y = retained, fill = "Protein-coding reads passing filterByExpr"),
+             width = 0.94, colour = "white", linewidth = 0.15) +
+    age_axis() +
     scale_y_continuous(labels = scales::label_number(scale = 1e-6, suffix = "M")) +
-    scale_fill_manual(values = c("Protein-coding" = "#80B6E9",
-                                  "Other or unannotated biotype" = "#48484E"),
-                      breaks = c("Protein-coding", "Other or unannotated biotype")) +
-    labs(title = "Uniquely assigned reads by gene biotype",
+    scale_fill_manual(values = c("Protein-coding reads passing filterByExpr" = "#80B6E9",
+                                  "All uniquely assigned reads" = "#48484E"),
+                      breaks = c("All uniquely assigned reads",
+                                 "Protein-coding reads passing filterByExpr")) +
+    labs(title = "Uniquely assigned reads retained after gene filtering",
+         subtitle = sprintf("Lowest retained reads: %s (%s, %s WPC); %s expressed genes",
+                            scales::comma(lowest_retained$retained),
+                            lowest_retained$run, lowest_retained$wpc,
+                            scales::comma(lowest_retained$expressed)),
          x = "Weeks post-conception (WPC)", y = "Assigned reads", fill = NULL) +
     base_theme, "06_unique_gene_biotypes.png")
 
@@ -419,7 +399,7 @@ save_plot(age_plot(gene_totals, protein, "Uniquely assigned protein-coding gene 
                                                               suffix = "M")),
           "08_protein_coding_counts.png")
 
-protein_gene_counts <- rowSums(counts[is_pc, , drop = FALSE])
+protein_gene_counts <- rowSums(protein_counts)
 bin_width <- 100000
 bin_min <- min(protein_gene_counts)
 bin_starts <- seq(bin_min, max(protein_gene_counts), by = bin_width)
@@ -450,25 +430,8 @@ save_plot(
          x = "Total assigned reads per gene", y = "Number of genes (log1p scale)") +
     base_theme, "09_protein_coding_gene_count_distribution.png")
 
-analysis_metadata <- read_tsv(input("analysis", "data", "sample_metadata.tsv"),
-                              show_col_types = FALSE)
-check_samples(analysis_metadata$run, metadata, "analysis sample metadata")
-if (anyNA(analysis_metadata$wpc) ||
-    any(analysis_metadata$wpc != metadata$wpc[match(analysis_metadata$run, metadata$run)])) {
-  stop("Analysis and raw sample metadata disagree on WPC")
-}
-protein_counts <- as.matrix(read.csv(input("analysis", "data", "protein_coding_counts.csv"),
-                                     row.names = 1, check.names = FALSE))
-check_samples(colnames(protein_counts), metadata, "protein-coding count matrix")
-if (!is.numeric(protein_counts) || anyNA(protein_counts) || any(protein_counts < 0)) {
-  stop("Invalid protein-coding count matrix")
-}
-protein_counts <- protein_counts[, analysis_metadata$run, drop = FALSE]
-design <- cbind(Intercept = 1, splines::ns(analysis_metadata$wpc, df = 3))
-keep <- edgeR::filterByExpr(edgeR::DGEList(protein_counts), design = design)
-if (!any(keep)) stop("No protein-coding genes passed edgeR filtering")
-filtered_genes <- tibble(run = colnames(protein_counts),
-                         detected = colSums(protein_counts[keep, , drop = FALSE] > 0)) %>%
+filtered_genes <- plot_inputs$samples %>%
+  transmute(run, detected = expressed_genes) %>%
   attach_metadata("edgeR-filtered protein-coding counts")
 save_plot(age_plot(filtered_genes, detected, "edgeR-filtered protein-coding genes",
                    "Number of genes") +
@@ -477,31 +440,25 @@ save_plot(age_plot(filtered_genes, detected, "edgeR-filtered protein-coding gene
                                   "having at least one uniquely assigned read in the sample")),
           "10_detected_protein_coding_genes.png")
 
-pca_counts <- as.matrix(read.csv(input("analysis", "data", "plotting_counts.csv"),
-                                 row.names = 1, check.names = FALSE))
-check_samples(colnames(pca_counts), metadata, "PCA count matrix")
-if (!is.numeric(pca_counts) || anyNA(pca_counts) || any(pca_counts < 0) ||
-    nrow(pca_counts) < 500) {
-  stop("PCA requires at least 500 genes with valid counts")
-}
-pca_counts <- pca_counts[, analysis_metadata$run, drop = FALSE]
-vst_counts <- DESeq2::vst(pca_counts)
-gene_variance <- apply(vst_counts, 1, var)
+pca_counts <- plot_inputs$age$log_cpm
+if (nrow(pca_counts) < 500) stop("PCA requires at least 500 filtered genes")
+gene_variance <- apply(pca_counts, 1, var)
 if (any(!is.finite(gene_variance)) || sum(gene_variance > 0) < 500) {
   stop("PCA requires at least 500 genes with nonzero finite variance")
 }
 top_genes <- order(gene_variance, decreasing = TRUE)[seq_len(500)]
-pca <- prcomp(t(vst_counts[top_genes, , drop = FALSE]))
-variance_pct <- 100 * pca$sdev[1:2]^2 / sum(pca$sdev^2)
-pca_scores <- tibble(run = rownames(pca$x), PC1 = pca$x[, 1], PC2 = pca$x[, 2]) %>%
+pca <- pca_view(pca_counts[top_genes, , drop = FALSE])
+variance_pct <- pca$variance_pct
+pca_scores <- pca$scores %>%
   attach_metadata("PCA scores") %>%
   left_join(select(fastqc, run, reads), by = "run")
 if (anyNA(pca_scores$reads)) stop("Missing FastQC read totals for PCA samples")
 pc_labels <- sprintf("PC%d (%.1f%% variance)", 1:2, variance_pct)
-pca_subtitle <- "Variance-stabilized counts; 500 most variable protein-coding genes"
+pca_subtitle <- "TMM log2-CPM; 500 most variable filtered protein-coding genes"
+sex_colours <- plot_sex_colours
 sex_depth_scales <- function() {
   list(
-    scale_colour_manual(name = "Sex", values = c(female = "#D83C85", male = "#2465B1"),
+    scale_colour_manual(name = "Sex", values = sex_colours,
                         labels = c(female = "Female", male = "Male")),
     scale_alpha_continuous(name = "Total reads", range = c(0.4, 1),
                            limits = range(fastqc$reads),
@@ -519,11 +476,17 @@ save_plot(
          x = pc_labels[1], y = pc_labels[2]) +
     base_theme, "11_protein_coding_pca.png", width = 9)
 
-pc_age_plot <- function(component, title, filename) {
+pc_age_plot <- function(component, title, filename, colour_by_sex = FALSE) {
+  points <- if (colour_by_sex) {
+    list(geom_point(aes(colour = sex), size = 3, alpha = 0.85),
+         scale_colour_manual(values = sex_colours, guide = "none"))
+  } else {
+    geom_point(size = 3, alpha = 0.85, colour = "#4682B4")
+  }
   save_plot(
     ggplot(pca_scores, aes(x = wpc, y = .data[[component]])) +
       geom_hline(yintercept = 0, colour = "grey65", linewidth = 0.4) +
-      geom_point(size = 3, alpha = 0.85, colour = "#4682B4") +
+      points +
       scale_x_continuous(breaks = sort(unique(metadata$wpc))) +
       labs(title = title, subtitle = pca_subtitle,
            x = "Weeks post-conception (WPC)",
@@ -531,7 +494,8 @@ pc_age_plot <- function(component, title, filename) {
       base_theme, filename
   )
 }
-pc_age_plot("PC1", "PC1 by developmental age", "12_pc1_vs_wpc.png")
+pc_age_plot("PC1", "PC1 by developmental age", "12_pc1_vs_wpc.png",
+            colour_by_sex = TRUE)
 pc_age_plot("PC2", "PC2 by developmental age", "13_pc2_vs_wpc.png")
 
 if (nrow(metadata) != 32L) {
@@ -545,13 +509,7 @@ if (!setequal(single_replicate_weeks, c(10, 12, 18))) {
   stop("Expected single-replicate weeks 10, 12, and 18 WPC")
 }
 
-# Normalize using all protein-coding genes, then correlate only the genes that
-# passed the same edgeR expression filter used above.
-protein_dge <- edgeR::DGEList(protein_counts)
-protein_dge <- edgeR::normLibSizes(protein_dge, method = "TMM")
-log_cpm <- edgeR::cpm(protein_dge, log = TRUE, prior.count = 2)[
-  keep, metadata$run, drop = FALSE
-]
+log_cpm <- plot_inputs$age$log_cpm[, metadata$run, drop = FALSE]
 sample_sd <- apply(log_cpm, 2, stats::sd)
 if (nrow(log_cpm) == 0L || any(!is.finite(log_cpm)) ||
     any(!is.finite(sample_sd)) || any(sample_sd == 0)) {
