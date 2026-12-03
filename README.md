@@ -229,6 +229,9 @@ haplotype/PAR fix, run
 pre-fix summary in `quantification/Output/featurecounts-06112026/` with the
 current summary and writes
 `Results-presentation/Figures/data-filtering/24_haplo_fix_unique_assignment.png`.
+Run `Rscript analysis/data-filtering/table_haplo_fix_genes.R` to generate the
+top five increases and decreases in unique gene counts as PNG and TSV files in
+`Results-presentation/Tables/data-filtering/`.
 Plots 11–13 use TMM log2-CPM for the 500 most variable age-filtered
 protein-coding genes. Plot 11 shows PC1 against PC2, coloured by sex (pink for female, blue
 for male) with darker points indicating greater total FastQC read depth; plots
